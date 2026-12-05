@@ -1,5 +1,6 @@
 """Galactic HoloNet guild builder and private ticket desk."""
 import json
+import re
 import asyncio
 import logging
 import os
@@ -217,10 +218,50 @@ async def close(interaction: discord.Interaction):
     await interaction.followup.send("Archived. The assigned desk can read the record.",ephemeral=True)
 
 
+@app_commands.command(name="blacklist-alert", description="Notify everyone of a published active blacklist notice")
+@app_commands.guild_only()
+@app_commands.describe(notice="Copy Message Link from the published notice in active-blacklist-cases",
+                       confirm="Choose True to send the @everyone announcement")
+async def blacklist_alert(interaction: discord.Interaction, notice: str, confirm: bool = False):
+    guild = interaction.guild
+    if not (interaction.permissions.administrator or role(guild, "Staff") in interaction.user.roles):
+        return await interaction.response.send_message("Only HoloNet Staff or a server administrator can send this alert.", ephemeral=True)
+    target = channel(guild, "active-blacklist-cases")
+    if not target:
+        return await interaction.response.send_message("Run /setup-holonet first to create the active case registry.", ephemeral=True)
+    match = re.fullmatch(r"https://(?:www\.)?discord\.com/channels/([0-9]+)/([0-9]+)/([0-9]+)", notice.strip())
+    if not match or (int(match[1]), int(match[2])) != (guild.id, target.id):
+        return await interaction.response.send_message(f"Copy the message link from a published case in {target.mention}.", ephemeral=True)
+    if not confirm:
+        return await interaction.response.send_message(f"This will mention everyone in {target.mention}. Run the command with confirm: True to send.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    async with locks[guild.id]:
+        permissions = target.permissions_for(guild.me)
+        if not all((permissions.view_channel, permissions.send_messages, permissions.read_message_history, permissions.mention_everyone)):
+            return await interaction.followup.send(f"Grant the bot View Channel, Send Messages, Read Message History and Mention @everyone in {target.mention}.", ephemeral=True)
+        message_id = int(match[3])
+        key = "alert/" + str(message_id)
+        if lookup(guild, key):
+            return await interaction.followup.send("This notice already has an announcement.", ephemeral=True)
+        try:
+            original = await target.fetch_message(message_id)
+            if original.author.bot:
+                return await interaction.followup.send("Choose the staff-authored case notice.", ephemeral=True)
+            alert = await target.send(f"@everyone **New active blacklist case**\nRead the published staff notice: {original.jump_url}",
+                                      allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False))
+        except discord.NotFound:
+            return await interaction.followup.send("The linked notice is no longer available.", ephemeral=True)
+        except discord.HTTPException:
+            return await interaction.followup.send("Discord could not confirm delivery. Check the registry before retrying.", ephemeral=True)
+        remember(guild, key, alert)
+    await interaction.followup.send(f"Published: {alert.jump_url}", ephemeral=True)
+
+
 def install(host):
     client = host.bot
     client.tree.add_command(setup)
     client.tree.add_command(close)
+    client.tree.add_command(blacklist_alert)
     original_setup = client.setup_hook
     async def setup_hook():
         client.add_view(Desk())
